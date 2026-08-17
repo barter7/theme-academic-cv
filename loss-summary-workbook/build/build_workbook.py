@@ -15,6 +15,7 @@ Run:  python3 build/build_workbook.py
 """
 import json
 import os
+import re
 import sys
 from datetime import date
 
@@ -96,6 +97,19 @@ F_INCURRED = ('IF([@[Row Active]]=0,0,IF([@[Total Incurred]]="",'
 F_KEY = 'IF([@[Row Active]]=0,"",TRIM([@[Claim ID]]&"")&"|"&[@LOC])'
 F_FIRST = ('IF([@[Claim Key]]="",0,IF(MATCH([@[Claim Key]],[Claim Key],0)'
            '=ROW()-ROW(INDEX([Claim Key],1))+1,1,0))')
+
+
+def qualify(formula, table):
+    """Rewrite structured-reference shorthand into the canonical stored form
+    Excel writes to disk: [@Col] / [@[Col]] -> Table[[#This Row],[Col]] and a
+    bare in-table [Col] -> Table[Col].  Excel's file parser repairs (removes)
+    formulas stored with the shorthand, so never ship it."""
+    s = formula
+    s = re.sub(r"\[@\[([^\]]+)\]\]", lambda m: "\x00" + m.group(1) + "\x01", s)
+    s = re.sub(r"\[@([^\[\]]+)\]", lambda m: "\x00" + m.group(1) + "\x01", s)
+    s = re.sub(r"(?<![\w\]])\[([A-Za-z][^\[\]]*)\]", lambda m: f"{table}[{m.group(1)}]", s)
+    s = s.replace("\x00", table + "[[#This Row],[").replace("\x01", "]]")
+    return s
 
 
 def cur_derived():
@@ -458,11 +472,8 @@ def build_data_entry(wb):
                     "blank. Everything above Band 7 falls in Layer 8.").style = "lsw_note"
     ws.row_dimensions[14].height = 40
     hdr = 16
-    header_row(ws, hdr, 14, ["LOC", "Go-Fwd Exposure"] + [f"Band {k}" for k in range(1, 8)],
-               height=30)
-    tcols = [TableColumn(id=i + 1, name=n) for i, n in
-             enumerate(["LOC", "Go-Fwd Exposure"] + [f"Band {k}" for k in range(1, 8)])]
-    tcols[1].name = "Go-Forward Exposure"
+    settings_names = ["LOC", "Go-Forward Exposure"] + [f"Band {k}" for k in range(1, 8)]
+    header_row(ws, hdr, 14, settings_names, height=30)
     for r in range(hdr + 1, hdr + 1 + SETTINGS_ROWS):
         for c in range(14, 23):
             cell = ws.cell(r, c)
@@ -471,8 +482,7 @@ def build_data_entry(wb):
                 cell.number_format = '#,##0'
             elif c > 15:
                 cell.number_format = FMT_MONEY
-    names = ["LOC", "Go-Forward Exposure"] + [f"Band {k}" for k in range(1, 8)]
-    tcols = [TableColumn(id=i + 1, name=n) for i, n in enumerate(names)]
+    tcols = [TableColumn(id=i + 1, name=n) for i, n in enumerate(settings_names)]
     t = Table(displayName="LOCSettings", ref=f"N{hdr}:V{hdr + SETTINGS_ROWS}", tableColumns=tcols)
     t.tableStyleInfo = TableStyleInfo(name="TableStyleLight9", showRowStripes=True)
     ws.add_table(t)
@@ -507,6 +517,8 @@ def build_data_entry(wb):
             "Term Seq": FMT_NUM}
     tcols = []
     for i, (name, formula) in enumerate(cols, start=1):
+        if formula:
+            formula = qualify(formula, "PolicyTerms")
         tc = TableColumn(id=i, name=name)
         if formula:
             tc.calculatedColumnFormula = TableFormula(attr_text=formula)
@@ -546,7 +558,7 @@ def build_loss_sheet(wb, sheet_name, table_name, derived, blurb):
     ws.sheet_view.zoomScale = 90
 
     all_cols = [(n, w, None, f) for (n, w, f) in RAW_COLS] + \
-               [(n, w, fo, f) for (n, w, fo, f) in derived]
+               [(n, w, qualify(fo, table_name), f) for (n, w, fo, f) in derived]
 
     tcols = []
     for i, (name, width, formula, fmt) in enumerate(all_cols, start=1):

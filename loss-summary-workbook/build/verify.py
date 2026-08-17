@@ -83,6 +83,7 @@ RE_AT_BRACKET = re.compile(r"(\w*)\[@\[([^\]\[]+)\]\]")
 RE_AT_PLAIN = re.compile(r"(\w*)\[@([^\]\[]+)\]")
 RE_WHOLE = re.compile(r"(\w+)\[([A-Za-z][^\]\[]*)\]")
 RE_WHOLE_ANY = re.compile(r"(\w*)\[([A-Za-z][^\]\[]*)\]")
+RE_THIS_ROW = re.compile(r"(\w+)\[\[#This Row\],\[([^\]\[]+)\]\]")
 
 
 def check_refs(wb, tables):
@@ -97,8 +98,19 @@ def check_refs(wb, tables):
                 for t in tables.values():
                     if t.sheet == ws.title and t.r1 <= cell.row <= t.r2:
                         owner = t
+                for m in RE_THIS_ROW.finditer(f):
+                    seen += 1
+                    tname, col = m.group(1), m.group(2)
+                    t = tables.get(tname)
+                    if t is None:
+                        fail(f"{ws.title}!{cell.coordinate}: unknown table {tname!r}")
+                        bad += 1
+                    elif col not in t.cols:
+                        fail(f"{ws.title}!{cell.coordinate}: unknown column {col!r} in {tname}")
+                        bad += 1
+                f2 = RE_THIS_ROW.sub("X", f)
                 for rx in (RE_AT_BRACKET, RE_AT_PLAIN):
-                    for m in rx.finditer(f):
+                    for m in rx.finditer(f2):
                         seen += 1
                         tname, col = m.group(1), m.group(2)
                         t = tables.get(tname) if tname else owner
@@ -108,7 +120,7 @@ def check_refs(wb, tables):
                         elif col not in t.cols:
                             fail(f"{ws.title}!{cell.coordinate}: unknown column {col!r} in {t.name}")
                             bad += 1
-                stripped = RE_AT_BRACKET.sub("X", RE_AT_PLAIN.sub("X", f))
+                stripped = RE_AT_BRACKET.sub("X", RE_AT_PLAIN.sub("X", f2))
                 for m in RE_WHOLE_ANY.finditer(stripped):
                     tname, col = m.group(1), m.group(2)
                     t = tables.get(tname) if tname else owner
@@ -124,6 +136,53 @@ def check_refs(wb, tables):
     if bad == 0:
         ok(f"{seen} structured references all resolve to real table columns")
     return bad == 0
+
+
+def check_tables(wb, tables):
+    bad = 0
+    for t in tables.values():
+        ws = wb[t.sheet]
+        if t.c2 - t.c1 + 1 != len(t.cols):
+            fail(f"table {t.name}: ref spans {t.c2 - t.c1 + 1} columns but has {len(t.cols)} column defs")
+            bad += 1
+        for j, name in enumerate(t.cols):
+            cellv = ws.cell(t.hdr, t.c1 + j).value
+            if cellv != name:
+                fail(f"table {t.name}: header cell {get_column_letter(t.c1 + j)}{t.hdr} "
+                     f"says {cellv!r} but column is named {name!r} -- Excel repairs this")
+                bad += 1
+        seen_names = set()
+        for name in t.cols:
+            if name in seen_names:
+                fail(f"table {t.name}: duplicate column name {name!r}")
+                bad += 1
+            seen_names.add(name)
+    shorthand = 0
+    for ws in wb.worksheets:
+        for tobj in ws._tables.values():
+            for c in tobj.tableColumns:
+                if c.calculatedColumnFormula:
+                    txt = c.calculatedColumnFormula.attr_text
+                    t2 = RE_THIS_ROW.sub("X", txt)
+                    if "[@" in t2 or re.search(r"(?<![\w\]])\[[A-Za-z]", t2):
+                        fail(f"table {tobj.name} column {c.name!r}: stored formula uses "
+                             f"structured-ref shorthand -- Excel repairs this: {txt[:80]}")
+                        shorthand += 1
+        for row in ws.iter_rows():
+            for cell in row:
+                f = cell.value
+                if not isinstance(f, str) or not f.startswith("="):
+                    continue
+                t2 = RE_THIS_ROW.sub("X", f)
+                t2 = re.sub(r'"[^"]*"', '""', t2)
+                if "[@" in t2 or re.search(r"(?<![\w\]])\[[A-Za-z]", t2):
+                    fail(f"{ws.title}!{cell.coordinate}: cell formula uses structured-ref "
+                         f"shorthand -- Excel repairs this: {f[:80]}")
+                    shorthand += 1
+    if bad == 0 and shorthand == 0:
+        ok(f"{len(tables)} tables structurally sound (headers match column names, "
+           f"no shorthand structured refs)")
+    return bad + shorthand == 0
 
 
 def check_names(wb):
@@ -293,6 +352,12 @@ def a1_rewrite(wb, tables):
                     t = tables.get(m.group(1)) if m.group(1) else owner
                     return f"${t.letter(m.group(2))}{cell.row}"
 
+                def this_row_q(m):
+                    t = tables.get(m.group(1))
+                    if t is None or m.group(2) not in t.cols:
+                        return m.group(0)
+                    return f"${t.letter(m.group(2))}{cell.row}"
+
                 def whole(m):
                     t = tables.get(m.group(1)) if m.group(1) else owner
                     if t is None or m.group(2) not in t.cols:
@@ -300,7 +365,8 @@ def a1_rewrite(wb, tables):
                     return (m.group(1) and "" or "") + t.whole(m.group(2)) \
                         if not m.group(1) else t.whole(m.group(2))
 
-                g = RE_AT_BRACKET.sub(this_row, f)
+                g = RE_THIS_ROW.sub(this_row_q, f)
+                g = RE_AT_BRACKET.sub(this_row, g)
                 g = RE_AT_PLAIN.sub(this_row, g)
                 g = RE_WHOLE_ANY.sub(whole, g)
                 if g != f:
@@ -680,6 +746,7 @@ def main():
     wb = openpyxl.load_workbook(BOOK)
     tables = load_tables(wb)
     check_refs(wb, tables)
+    check_tables(wb, tables)
     check_names(wb)
     check_functions(wb)
     check_balance(wb)
