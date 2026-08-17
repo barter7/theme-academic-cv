@@ -129,3 +129,63 @@ working unchanged.
    mapping needs, and it is additive.
 4. If a fixed corporate look is required, apply the brand theme/fonts to this template once; as
    a plain .xlsx it will hold formatting through email, SharePoint and copy-paste into decks.
+
+---
+
+# Addendum — review of the 2025 version (`Loss_Summary_Workbook_2025_.xlsm`)
+
+The 2025 file is a substantial, well-directed evolution: it retired Power BI and moved the whole
+pipeline into one Excel file, with the transformations in **Power Query** feeding a query table
+(`LargeLosses`) and a pivot (`Loss Summary`). Several of its ideas independently confirm the 2.0
+design (exact-match lookup tables replacing first-letter inference; a combined upload sheet with
+control totals). Everything it added has now been folded into 2.0 — and the pieces of it that were
+broken in the live file have been repaired in the process.
+
+## What the 2025 version does
+
+* **Power Query pipeline** (15 queries): trims/upper-cases the pasted run; maps coverage text via
+  an exact-match `LOBLookup`; maps status via `StatusLookup` with a reserves-based fallback
+  (positive O/S ⇒ Open); maps full state names via `StateLookup`; assigns the policy term by
+  expanding every term into one row per day and joining on date of loss; **groups rows by
+  LOB + Claim ID** so split claims (medical / indemnity / expense) roll up into one claim;
+  appends a stub row per term so empty years still appear; then derives days-active,
+  **annualized incurred**, an 8-**layer loss stratification** from per-LOB band tops,
+  **go-forward-exposure-adjusted incurred**, undeveloped loss rates, and a Months age column.
+* **Exhibits**: a pivot-table Loss Summary by LOB × policy year; a LargeLosses query table; a
+  Loss Stratification exhibit; 5 policy blocks on Data Entry (up from 4).
+* **One macro** (`SortLargeLosses`): filters the large-loss table by cell highlight color.
+
+## Problems found in the 2025 file as uploaded
+
+| # | Finding | Evidence |
+|---|---------|----------|
+| 1 | **The refresh problem moved, it didn't go away.** The Loss Summary pivot and LargeLosses query table hold whatever data was loaded at the last Refresh All; the pasted Upload sheet can be newer than every exhibit with no visible warning. | Pivot cache and query table saved with stale values. |
+| 2 | **"Valued As Of" flows into the output as zero**, so the `Months` age column computes large negative numbers (−1441 … −1513 in the saved Loss Summary and LargeLosses). | The Data Entry cascading-IF chains returned blank; Power Query typed it as date zero. |
+| 3 | **The LDF table is orphaned.** A hidden `LDF` sheet carries a full factor set (WC/AL/GL, ages 1–360 months, paid and incurred) — and nothing in the workbook references it. The development leg was started but never wired up. | No formula, query or pivot uses the LDF sheet. |
+| 4 | **The hidden `Summary` narrative sheet is dead** — every formula shows `#REF!` (the sheet it referenced was deleted). It also uses `LET`/`FILTER`/`XMATCH`, which ties the file to Excel 365. | `#REF!` throughout. |
+| 5 | **Unconfigured lines silently lose money in the stratification.** In the M code, a LOB with no band row gets nulls replaced by 0 and every layer computes 0 — the claim's incurred appears in no layer. | `Replaced Value1` step + layer logic. |
+| 6 | Data Entry still uses fixed 20-row cascading-IF blocks (now 5 of them), annual-only expirations, and no input validation; the day-per-row term expansion in `LOB_All` grows to ~1,800 rows per term and joins on exact date. | Same structural issues as 1.0. |
+| 7 | The color-filter macro makes the file an `.xlsm`, which some mail gateways and SharePoint policies block, for a one-line convenience. | `Module1.SortLargeLosses`. |
+
+## What 2.0 absorbed from it (and fixed on the way in)
+
+| 2025 feature | In 2.0 | Notes |
+|---|---|---|
+| Exact-match LOB / status / state lookup tables | **Lists sheet, seeded with the 2025 tables verbatim** (53 coverage spellings, 28 statuses, 53 state names) plus the broader 2.0 defaults. | Same data, but unmapped values are counted on Data Checks instead of joining to null. |
+| Reserves-based status fallback | Adopted: unknown status ⇒ Open if O/S > 0, else Closed. | Replaces the old first-letter fallback. |
+| Claim roll-up (group by LOB + Claim ID) | Adopted, formula-based: rows sharing a claim key are summed; the claim is Open if any row is open; counts, rankings, retention and layers all work at claim level. | The 1.0-era "duplicate ID" error check became an informational "claims spanning multiple rows" count. |
+| Filter 1 / Filter 2 tag columns | Paste zone is now A:L, matching the 2025 Upload layout exactly; the tags carry through to the claim exhibits. | Replaces the color-highlight macro workflow with a filterable column — no VBA. |
+| Upload control totals | Control-totals block beside each paste sheet (rows, distinct claims, date range, paid/O/S/incurred). | |
+| Loss stratification | **Stratification sheet**: per-LOC band tops on Data Entry, 8 layers allocated claim-by-claim, by policy year, with dynamic "$250K xs $250K"-style layer labels, a stacked chart, a claims-reaching-layer row, and a tie-out column proving layers sum to total incurred. | A line with no bands reports ground-up in Layer 1 and is flagged — never zeroed out. |
+| Annualization / days active | **Projection sheet**: days elapsed to the valuation date (not to "today", which the M code used — the data's age is the valuation date), annualized incurred and annualized loss rates. | |
+| Go-forward exposure adjustment | Per-LOC go-forward exposure on Data Entry; Projection restates each year's rate at it (plain and annualized). | 2025 had this wired to a hard-coded exposure of 1. |
+| LDF table | **LDF sheet carries the 2025 factor set (1,080 rows) and is actually applied**: Projection computes each period's age in months, looks up paid and incurred LDFs, and reports ultimates on both bases plus developed loss rates. Reported-vs-ultimate chart added. | Completes the work the 2025 file started; fixes the negative-months bug by guarding the valuation date. |
+| Five+ lines of business | Unlimited — the policy table and LOC list already accepted any line; the LOC list now includes the 2025 codes (XS WC, IM, PKG, BOP, PROP…). | |
+
+Data Checks grew from 19 to 25 (multi-row claim count, unrecognised states, missing bands /
+go-forward exposure / LDFs for the selected line, and a stratification tie-out).
+
+The full verification harness was extended to the new semantics: the generated sample now
+includes split-row claims, full state names and messy carrier statuses, and every exhibit —
+including the new Projection and Stratification sheets and the claim-level rollups — is compared
+against an independent recomputation after a real recalculation pass. All checks pass.
